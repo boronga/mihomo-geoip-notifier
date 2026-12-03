@@ -1,0 +1,17 @@
+# Runtime logs and state
+notifier.log*
+notifier.pid
+launchd.*.log
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
