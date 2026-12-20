@@ -371,6 +371,80 @@ def find_clash_verge_config_dir() -> Optional[Path]:
     return None
 
 
+def find_flclash_config_dir() -> Optional[Path]:
+    """Locate the default FlClash user data directory."""
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            candidates.append(Path(appdata) / "com.follow/clash")
+        candidates.append(Path.home() / "AppData/Roaming/com.follow/clash")
+    elif sys.platform == "darwin":
+        candidates.append(
+            Path.home() / "Library/Application Support/com.follow/clash"
+        )
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        if xdg:
+            candidates.append(Path(xdg) / "com.follow/clash")
+        candidates.append(Path.home() / ".config/com.follow/clash")
+
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _normalize_controller_host_port(ctrl: str) -> str:
+    ctrl = str(ctrl or "").strip()
+    if not ctrl:
+        return ""
+    scheme, separator, address = ctrl.partition("://")
+    prefix = ""
+    if separator:
+        if scheme.lower() not in ("http", "https"):
+            return ""
+        if scheme.lower() == "https":
+            prefix = "https://"
+        ctrl = address
+    ctrl = ctrl.rstrip("/")
+    if not ctrl or any(char in ctrl for char in "@/?#"):
+        return ""
+    if ctrl.startswith(":"):
+        ctrl = "127.0.0.1" + ctrl
+    elif ctrl.startswith("0.0.0.0:"):
+        ctrl = "127.0.0.1:" + ctrl.split(":", 1)[1]
+    return prefix + ctrl
+
+
+def parse_flclash_config(config_dir: Optional[Path]) -> dict[str, Any]:
+    """Extract controller and auth settings from FlClash shared_preferences.json and config.yaml."""
+    info = parse_clash_config_yaml(config_dir)
+    if not config_dir:
+        return info
+
+    prefs_file = config_dir / "shared_preferences.json"
+    if prefs_file.is_file():
+        try:
+            raw = json.loads(prefs_file.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(raw, dict):
+                return info
+            fcfg_raw = raw.get("flutter.config")
+            fcfg = json.loads(fcfg_raw) if isinstance(fcfg_raw, str) else fcfg_raw
+            if isinstance(fcfg, dict):
+                patch = fcfg.get("patchClashConfig")
+                if isinstance(patch, dict):
+                    ec = str(patch.get("external-controller") or "").strip()
+                    sec = str(patch.get("secret") or "").strip()
+                    if ec:
+                        info["external-controller"] = ec
+                    if sec:
+                        info["secret"] = sec
+        except (OSError, ValueError, TypeError):
+            pass
+    return info
+
+
 def parse_clash_config_yaml(config_dir: Optional[Path]) -> dict[str, Any]:
     """Extract controller and auth settings from Mihomo config.yaml without PyYAML."""
     info: dict[str, Any] = {
@@ -521,34 +595,65 @@ class MihomoClient:
     def __init__(self, timeout: float = 4.0) -> None:
         self.timeout = timeout
         self._lock = threading.Lock()
-        self._transport: Optional[tuple[str, str]] = None
+        self._transport: Optional[tuple[str, str, str, str, Optional[tuple[str, str]]]] = None
         self._secret: str = ""
         self._yaml_auth: Optional[tuple[str, str]] = None
+        self._client_name: str = ""
+        self._last_priority_check: float = 0.0
         self._win_api = _init_win32_pipe_api() if sys.platform == "win32" else None
 
     @property
     def yaml_auth(self) -> Optional[tuple[str, str]]:
         return self._yaml_auth
 
-    def _discover_endpoints(self) -> list[tuple[str, str]]:
-        cfg_dir = find_clash_verge_config_dir()
-        cfg = parse_clash_config_yaml(cfg_dir)
-        self._secret = str(cfg.get("secret") or "")
+    @property
+    def client_name(self) -> str:
+        return self._client_name
+
+    @staticmethod
+    def _extract_auth(cfg: dict[str, Any]) -> Optional[tuple[str, str]]:
         auth_list = cfg.get("authentication") or []
         if auth_list and ":" in auth_list[0]:
-            u, p = auth_list[0].split(":", 1)
-            self._yaml_auth = (u, p)
-        else:
-            self._yaml_auth = None
+            user_part, pass_part = auth_list[0].split(":", 1)
+            return (user_part, pass_part)
+        return None
 
-        endpoints: list[tuple[str, str]] = []
-        seen: set[tuple[str, str]] = set()
+    def _discover_endpoints(
+        self,
+    ) -> list[tuple[str, str, str, str, Optional[tuple[str, str]]]]:
+        """Discover Mihomo controller endpoints with default priority: FlClash > Clash Verge."""
+        endpoints: list[tuple[str, str, str, str, Optional[tuple[str, str]]]] = []
+        seen: set[tuple[str, str, str]] = set()
 
-        def add(kind: str, target: str) -> None:
-            key = (kind, target)
+        def add(
+            client_name: str,
+            kind: str,
+            target: str,
+            secret: str,
+            yaml_auth: Optional[tuple[str, str]],
+        ) -> None:
+            key = (client_name, kind, target)
             if target and key not in seen:
                 seen.add(key)
-                endpoints.append(key)
+                endpoints.append((client_name, kind, target, secret, yaml_auth))
+
+        # 1. FlClash (highest priority when both clients exist)
+        fl_dir = find_flclash_config_dir()
+        if fl_dir:
+            fl_cfg = parse_flclash_config(fl_dir)
+            fl_secret = str(fl_cfg.get("secret") or "")
+            fl_auth = self._extract_auth(fl_cfg)
+            fl_ctrl = _normalize_controller_host_port(
+                str(fl_cfg.get("external-controller") or "")
+            )
+            if fl_ctrl:
+                add("flclash", "tcp", fl_ctrl, fl_secret, fl_auth)
+
+        # 2. Clash Verge Rev
+        cfg_dir = find_clash_verge_config_dir()
+        cfg = parse_clash_config_yaml(cfg_dir)
+        verge_secret = str(cfg.get("secret") or "")
+        verge_auth = self._extract_auth(cfg)
 
         if sys.platform == "win32":
             try:
@@ -566,28 +671,37 @@ class MihomoClient:
                     )
                 )
                 for name in pipes:
-                    add("pipe", r"\\.\pipe\\" + name)
+                    add("clash-verge", "pipe", r"\\.\pipe\\" + name, verge_secret, verge_auth)
             except OSError:
                 pass
-            add("pipe", str(cfg.get("external-controller-pipe") or ""))
+            add(
+                "clash-verge",
+                "pipe",
+                str(cfg.get("external-controller-pipe") or ""),
+                verge_secret,
+                verge_auth,
+            )
         else:
-            add("unix", str(cfg.get("external-controller-unix") or ""))
+            add(
+                "clash-verge",
+                "unix",
+                str(cfg.get("external-controller-unix") or ""),
+                verge_secret,
+                verge_auth,
+            )
             for sock_path in sorted(glob.glob("/tmp/verge/verge-mihomo*.sock")):
-                add("unix", sock_path)
+                add("clash-verge", "unix", sock_path, verge_secret, verge_auth)
 
-        ctrl = str(cfg.get("external-controller") or "").strip()
+        configured_ctrl = str(cfg.get("external-controller") or "").strip()
+        ctrl = _normalize_controller_host_port(configured_ctrl or "127.0.0.1:9097")
         if ctrl:
-            if ctrl.startswith(":"):
-                ctrl = "127.0.0.1" + ctrl
-            elif ctrl.startswith("0.0.0.0:"):
-                ctrl = "127.0.0.1:" + ctrl.split(":", 1)[1]
-            add("tcp", ctrl)
-        else:
-            add("tcp", "127.0.0.1:9097")
+            add("clash-verge", "tcp", ctrl, verge_secret, verge_auth)
 
         return endpoints
 
-    def _request_pipe(self, pipe_path: str, endpoint: str) -> tuple[int, bytes]:
+    def _request_pipe(
+        self, pipe_path: str, endpoint: str, secret: str
+    ) -> tuple[int, bytes]:
         ctypes, wt, k32 = self._win_api
         invalid = ctypes.c_void_p(-1).value
         handle = k32.CreateFileW(
@@ -609,8 +723,8 @@ class MihomoClient:
                 "Host: localhost",
                 "Connection: close",
             ]
-            if self._secret:
-                headers.append(f"Authorization: Bearer {self._secret}")
+            if secret:
+                headers.append(f"Authorization: Bearer {secret}")
             req_bytes = ("\r\n".join(headers) + "\r\n\r\n").encode("utf-8")
 
             written = wt.DWORD(0)
@@ -644,7 +758,9 @@ class MihomoClient:
         resp.begin()
         return resp.status, resp.read()
 
-    def _request_unix(self, sock_path: str, endpoint: str) -> tuple[int, bytes]:
+    def _request_unix(
+        self, sock_path: str, endpoint: str, secret: str
+    ) -> tuple[int, bytes]:
         if not hasattr(socket, "AF_UNIX"):
             raise MihomoError("AF_UNIX not supported on this platform")
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -656,8 +772,8 @@ class MihomoClient:
                 "Host: localhost",
                 "Connection: close",
             ]
-            if self._secret:
-                headers.append(f"Authorization: Bearer {self._secret}")
+            if secret:
+                headers.append(f"Authorization: Bearer {secret}")
             req_bytes = ("\r\n".join(headers) + "\r\n\r\n").encode("utf-8")
             sock.sendall(req_bytes)
             resp = http.client.HTTPResponse(sock)
@@ -668,17 +784,23 @@ class MihomoClient:
         finally:
             sock.close()
 
-    def _request_tcp(self, host_port: str, endpoint: str) -> tuple[int, bytes]:
+    def _request_tcp(
+        self, host_port: str, endpoint: str, secret: str
+    ) -> tuple[int, bytes]:
+        use_tls = host_port.startswith("https://")
+        if use_tls:
+            host_port = host_port[len("https://") :]
         if ":" in host_port:
             host, port_str = host_port.rsplit(":", 1)
             port = int(port_str)
         else:
-            host, port = host_port, 9097
-        conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
+            host, port = host_port, 443 if use_tls else 9097
+        connection = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
+        conn = connection(host, port, timeout=self.timeout)
         try:
             headers = {"Connection": "close"}
-            if self._secret:
-                headers["Authorization"] = f"Bearer {self._secret}"
+            if secret:
+                headers["Authorization"] = f"Bearer {secret}"
             conn.request("GET", endpoint, headers=headers)
             resp = conn.getresponse()
             return resp.status, resp.read()
@@ -688,40 +810,64 @@ class MihomoClient:
             conn.close()
 
     def _perform_raw(
-        self, transport: tuple[str, str], endpoint: str
+        self,
+        transport: tuple[str, str, str, str, Optional[tuple[str, str]]],
+        endpoint: str,
     ) -> tuple[int, bytes]:
-        kind, target = transport
+        _, kind, target, secret, _ = transport
         if kind == "pipe":
-            return self._request_pipe(target, endpoint)
+            return self._request_pipe(target, endpoint, secret)
         if kind == "unix":
-            return self._request_unix(target, endpoint)
+            return self._request_unix(target, endpoint, secret)
         if kind == "tcp":
-            return self._request_tcp(target, endpoint)
+            return self._request_tcp(target, endpoint, secret)
         raise MihomoError(f"Unknown transport kind: {kind}")
+
+    @staticmethod
+    def _is_endpoint_actively_routing(cfg_data: dict[str, Any]) -> bool:
+        tun = cfg_data.get("tun")
+        if isinstance(tun, dict) and bool(tun.get("enable")):
+            return True
+        http_port = int(cfg_data.get("mixed-port") or cfg_data.get("port") or 0)
+        if http_port > 0 and is_system_proxy_enabled_for_clash(http_port):
+            return True
+        return False
+
+    def _apply_transport_locked(
+        self, ep: tuple[str, str, str, str, Optional[tuple[str, str]]]
+    ) -> None:
+        changed = self._transport is None or self._transport[:3] != ep[:3]
+        self._transport = ep
+        self._client_name = ep[0]
+        self._secret = ep[3]
+        self._yaml_auth = ep[4]
+        self._last_priority_check = time.monotonic()
+        if changed:
+            logger.info(
+                "Connected to Mihomo controller [%s] via %s", ep[0], ep[1]
+            )
 
     def connect(self) -> tuple[str, str]:
         """Discover and verify a working Mihomo IPC endpoint."""
         with self._lock:
-            endpoints = self._discover_endpoints()
-            last_err: Optional[Exception] = None
-            for ep in endpoints:
-                try:
-                    status, body = self._perform_raw(ep, "/configs")
-                    if status == 200 and body:
-                        self._transport = ep
-                        logger.info("Connected to Mihomo controller via %s:%s", ep[0], ep[1])
-                        return ep
-                    last_err = MihomoError(f"HTTP {status} from {ep}")
-                except Exception as exc:
-                    last_err = exc
-            self._transport = None
-            raise MihomoError(f"Unable to connect to Mihomo controller: {last_err}")
+            ep = self._connect_locked()
+            return (ep[1], ep[2])
 
     def request_json(self, endpoint: str) -> Any:
         """Perform a GET request returning decoded JSON, auto-reconnecting once on error."""
         with self._lock:
             if self._transport is None:
                 self._transport = self._connect_locked()
+            elif (
+                endpoint == "/configs"
+                and time.monotonic() - self._last_priority_check >= 15.0
+            ):
+                previous = self._transport
+                try:
+                    self._connect_locked()
+                except MihomoError:
+                    self._transport = previous
+                    self._last_priority_check = time.monotonic()
             try:
                 status, body = self._perform_raw(self._transport, endpoint)
             except MihomoError:
@@ -737,18 +883,45 @@ class MihomoClient:
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise MihomoError(f"Invalid JSON from {endpoint}: {exc}") from exc
 
-    def _connect_locked(self) -> tuple[str, str]:
+    def _connect_locked(
+        self,
+    ) -> tuple[str, str, str, str, Optional[tuple[str, str]]]:
         endpoints = self._discover_endpoints()
         last_err: Optional[Exception] = None
+        first_reachable: Optional[
+            tuple[str, str, str, str, Optional[tuple[str, str]]]
+        ] = None
+        checked_clients: set[str] = set()
+
         for ep in endpoints:
+            client_name = ep[0]
+            if client_name in checked_clients:
+                continue
             try:
                 status, body = self._perform_raw(ep, "/configs")
                 if status == 200 and body:
-                    logger.info("Connected to Mihomo controller via %s:%s", ep[0], ep[1])
-                    return ep
-                last_err = MihomoError(f"HTTP {status} from {ep}")
+                    checked_clients.add(client_name)
+                    if first_reachable is None:
+                        first_reachable = ep
+                    try:
+                        cfg_data = json.loads(body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        cfg_data = {}
+                    if isinstance(cfg_data, dict) and self._is_endpoint_actively_routing(
+                        cfg_data
+                    ):
+                        self._apply_transport_locked(ep)
+                        return ep
+                    continue
+                last_err = MihomoError(f"HTTP {status} from {client_name} via {ep[1]}")
             except Exception as exc:
                 last_err = exc
+
+        if first_reachable is not None:
+            self._apply_transport_locked(first_reachable)
+            return first_reachable
+
+        self._transport = None
         raise MihomoError(f"Unable to connect to Mihomo controller: {last_err}")
 
     def get_configs(self) -> dict[str, Any]:
